@@ -1,0 +1,18 @@
+csn_mvcc_proto is a PostgreSQL test extension that prototypes the CSN-as-LSN
+publication rules described in the CSN MVCC mini-spec.
+
+The module is deliberately not wired into heap visibility.  It keeps a small
+shared-memory transaction-status store, pending commit ring, active-version
+array, and snapshot registry, then exposes SQL functions that exercise:
+
+* no early visibility during pre-publish;
+* prefix-safe watermark advancement when ring order differs from commit-LSN
+  order;
+* commit_lsn_valid blocking for reserved-but-unfilled pending slots;
+* abort-out-of-ring publication;
+* conservative visibility during out-of-lock watermark lag; and
+* conservative safety for ADD observed after a snapshot's CSN read.
+
+Run the `csn_mvcc_proto` Meson suite for deterministic SQL checks through TAP
+plus a small pgbench smoke test of the prototype hot path.  The test preloads
+the module so its shared-memory arena is allocated during postmaster startup.

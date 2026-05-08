@@ -1,0 +1,4 @@
+comment = 'CSN MVCC publication prototype'
+default_version = '1.0'
+module_pathname = '$libdir/csn_mvcc_proto'
+relocatable = true
