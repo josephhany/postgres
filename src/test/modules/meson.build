@@ -2,6 +2,7 @@
 
 subdir('brin')
 subdir('commit_ts')
+subdir('csn_mvcc_proto')
 subdir('delay_execution')
 subdir('dummy_index_am')
 subdir('dummy_seclabel')
