@@ -3,9 +3,20 @@
  * csn_mvcc_proto.c
  *		Shared-memory prototype for CSN-as-LSN MVCC publication rules.
  *
- * This module is intentionally a prototype/test harness.  It does not replace
- * heap visibility.  Instead, it exercises the synchronization and visibility
- * rules from the CSN MVCC mini-spec inside a live PostgreSQL backend.
+ * This module exercises the synchronization and visibility rules from the
+ * CSN MVCC mini-spec (v10) inside a live PostgreSQL backend.  It prototypes:
+ *
+ * - Eager ActiveIndex ADD at AssignTransactionId (spec S4, Bug 13 fix)
+ * - Pending-ring with commit_lsn_valid flag (spec S4, Bug 14 fix)
+ * - AdvanceWatermark outside PublishLock (spec S4, Issue 15 fix)
+ * - Watermark-by-prefix rule (spec S4, corrected v8)
+ * - Abort-out-of-ring (spec S4, v10 Issue 19)
+ * - Conservative-safety for out-of-lock watermark (spec C12, v10 Issue 20)
+ * - Conservative-safety for ADD-out-of-seqlock (spec C21, v10 Issue 21)
+ * - Minimal publish critical section: seqlock + swap + install (spec C11)
+ * - Seqlock-gated snapshot acquisition (spec S5)
+ * - Per-slot generation visibility reads (spec S5)
+ * - Release-rebuild-reacquire pattern for base-version staleness (spec S4)
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  *
@@ -210,8 +221,15 @@ csn_proto_version_contains(const CsnProtoActiveVersion *av, uint64 xid)
 	return false;
 }
 
-static void
-csn_proto_build_version_locked(uint64 xid, bool add)
+/*
+ * Build a new ActiveIndexVersion with xid added or removed.
+ * Returns the new version slot index.  Does NOT swap current_version_slot;
+ * the caller is responsible for installing the version at the appropriate
+ * point (inside or outside the publish critical section).
+ * Caller must hold CsnProto->lock.
+ */
+static int
+csn_proto_build_version(uint64 xid, bool add)
 {
 	CsnProtoActiveVersion *old_av;
 	CsnProtoActiveVersion *new_av;
@@ -248,7 +266,7 @@ csn_proto_build_version_locked(uint64 xid, bool add)
 
 	new_av->nxids = dst;
 	csn_proto_compute_version_bounds(new_av);
-	CsnProto->current_version_slot = new_slot;
+	return new_slot;
 }
 
 static CsnProtoTxn *
@@ -260,11 +278,20 @@ csn_proto_txn_locked(uint64 xid)
 	return &CsnProto->txns[xid];
 }
 
+/*
+ * Assign a new transaction ID (spec S4: AssignTransactionId with eager ADD).
+ *
+ * Sets TxnStatusStore to INPROGRESS with per-slot generation, then builds a
+ * new ActiveIndexVersion with the xid added and installs it.  In production
+ * this is a CAS-loop on current_active_version under XidGenLock (not
+ * PublishLock); here we use the single prototype lock.
+ */
 static uint64
 csn_proto_assign_locked(void)
 {
 	CsnProtoTxn *txn;
 	uint64		xid = CsnProto->next_xid++;
+	int			new_slot;
 
 	if (xid >= CSN_PROTO_MAX_XACTS)
 		elog(ERROR, "out of CSN prototype xids; reset the prototype");
@@ -274,9 +301,11 @@ csn_proto_assign_locked(void)
 	txn->xid = xid;
 	txn->commit_lsn = 0;
 	txn->state = CSN_PROTO_TXN_INPROGRESS;
+	pg_write_barrier();
 	txn->slot_gen++;
 
-	csn_proto_build_version_locked(xid, true);
+	new_slot = csn_proto_build_version(xid, true);
+	CsnProto->current_version_slot = new_slot;
 	CsnProto->last_assigned_xid = xid;
 
 	return xid;
@@ -301,6 +330,16 @@ csn_proto_snapshot_locked(uint64 snapshot_csn, int version_slot)
 	return snapid;
 }
 
+/*
+ * AdvanceWatermark (spec S4 watermark-by-prefix rule).
+ *
+ * GlobalPublishedCSN := max{ L : every commit with commit_lsn <= L in the
+ * ring has been installed }.  Slots with !commit_lsn_valid block the walk
+ * (Bug 14 fix in v9).  In production this runs outside PublishLock with
+ * monotonic CAS on GlobalPublishedCSN; here we use the prototype lock for
+ * shared-memory coordination, but call this AFTER the publish critical
+ * section to match the spec's structural separation (Issue 15 fix in v9).
+ */
 static uint64
 csn_proto_advance_watermark_locked(void)
 {
@@ -314,6 +353,8 @@ csn_proto_advance_watermark_locked(void)
 
 		if (!slot->used || !slot->commit_lsn_valid)
 			break;
+
+		pg_read_barrier();
 
 		if (slot->installed)
 			max_installed = Max(max_installed, slot->commit_lsn);
@@ -350,6 +391,16 @@ csn_proto_reserve_slot_locked(void)
 	return slotno;
 }
 
+/*
+ * Fill a pending-ring slot and set TxnStatusStore committed.
+ *
+ * Phase 1 (spec S4): fill ring slot with commit_lsn under a write barrier
+ * so AdvanceWatermark concurrent walkers never observe commit_lsn_valid
+ * with stale commit_lsn.
+ *
+ * Phase 2a (spec S4): set TxnStatusStore to COMMITTED using per-slot
+ * generation counter so visibility readers can detect torn reads.
+ */
 static void
 csn_proto_fill_slot_locked(int slotno, uint64 xid, uint64 commit_lsn)
 {
@@ -369,16 +420,21 @@ csn_proto_fill_slot_locked(int slotno, uint64 xid, uint64 commit_lsn)
 	if (txn->state != CSN_PROTO_TXN_INPROGRESS)
 		elog(ERROR, "prototype xid " UINT64_FORMAT " is not in progress", xid);
 
-	txn->slot_gen++;
-	txn->commit_lsn = commit_lsn;
-	txn->state = CSN_PROTO_TXN_COMMITTED;
-	txn->slot_gen++;
-
+	/* Phase 1: fill ring slot. */
 	slot->xid = xid;
 	slot->commit_lsn = commit_lsn;
 	pg_write_barrier();
 	slot->commit_lsn_valid = true;
+
+	/* Phase 2a: TxnStatusStore_SetCommitted with per-slot generation. */
+	txn->slot_gen++;
+	txn->commit_lsn = commit_lsn;
+	txn->state = CSN_PROTO_TXN_COMMITTED;
+	pg_write_barrier();
+	txn->slot_gen++;
 }
+
+/* ======================== SQL functions ======================== */
 
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_reset);
 Datum
@@ -453,6 +509,22 @@ csn_mvcc_proto_commit_begin(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(slotno);
 }
 
+/*
+ * Publish a committed transaction.
+ *
+ * Phase 2a (pre-build): Build ActiveIndexVersion with xid removed.
+ * In production this is Phase 2a work done outside PublishLock, overlapped
+ * with XLogFlush.
+ *
+ * Phase 3 (PublishCommit_Minimal): Under PublishLock the critical section
+ * contains only: seqlock odd, active-version pointer swap, slot install
+ * marker, seqlock even.  If the base version changed during pre-build, we
+ * use the release-rebuild-reacquire pattern from the spec.
+ *
+ * Phase 4 (AdvanceWatermark): Runs AFTER releasing PublishLock (Issue 15
+ * fix in v9).  In production this is lock-free with monotonic CAS on
+ * GlobalPublishedCSN; here we use a separate lock acquisition.
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_commit_publish);
 Datum
 csn_mvcc_proto_commit_publish(PG_FUNCTION_ARGS)
@@ -461,31 +533,93 @@ csn_mvcc_proto_commit_publish(PG_FUNCTION_ARGS)
 	bool		advance = PG_GETARG_BOOL(1);
 	uint64		watermark;
 	CsnProtoPendingSlot *slot;
+	uint64		pub_xid;
+	int			new_version_slot;
+	int			expected_base;
 
 	csn_proto_ensure_attached();
-	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 
+	/* Validate slot and capture xid for version build. */
+	LWLockAcquire(&CsnProto->lock, LW_SHARED);
 	if (slotno < 0 || slotno >= CsnProto->ring_next)
 		elog(ERROR, "invalid prototype pending-ring slot %d", slotno);
 	slot = &CsnProto->ring[slotno];
 	if (!slot->used || !slot->commit_lsn_valid)
 		elog(ERROR, "prototype pending-ring slot %d is not filled", slotno);
-	if (!slot->installed)
+	pub_xid = slot->xid;
+	if (slot->installed)
 	{
-		CsnProto->publish_seq++;
-		csn_proto_build_version_locked(slot->xid, false);
-		pg_write_barrier();
-		slot->installed = true;
-		CsnProto->publish_seq++;
-		CsnProto->published_commits++;
+		watermark = CsnProto->published_csn;
+		LWLockRelease(&CsnProto->lock);
+		goto maybe_advance;
+	}
+	LWLockRelease(&CsnProto->lock);
+
+	/*
+	 * Phase 2a pre-build: Build ActiveIndexVersion with xid removed.  The
+	 * version is built outside the publish critical section; we use a brief
+	 * lock acquisition for shared-memory coordination (in production this
+	 * would be lock-free via immutable version objects).
+	 */
+	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+	expected_base = CsnProto->current_version_slot;
+	new_version_slot = csn_proto_build_version(pub_xid, false);
+	LWLockRelease(&CsnProto->lock);
+
+	/*
+	 * Phase 3: Minimal critical section (spec S4 PublishCommit_Minimal).
+	 * Contains only: seqlock odd, active-version swap, slot install marker,
+	 * seqlock even.  If base version changed, release-rebuild-reacquire.
+	 */
+retry:
+	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+
+	if (CsnProto->current_version_slot != expected_base)
+	{
+		/*
+		 * Release-rebuild-reacquire (spec S4): base changed under us.
+		 * Free stale version, rebuild against new base, and retry.
+		 */
+		CsnProto->versions[new_version_slot].used = false;
+		LWLockRelease(&CsnProto->lock);
+
+		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+		expected_base = CsnProto->current_version_slot;
+		new_version_slot = csn_proto_build_version(pub_xid, false);
+		LWLockRelease(&CsnProto->lock);
+		goto retry;
 	}
 
-	if (advance)
-		watermark = csn_proto_advance_watermark_locked();
-	else
-		watermark = CsnProto->published_csn;
+	CsnProto->publish_seq++;					/* odd: writer active */
+	pg_write_barrier();
+
+	CsnProto->current_version_slot = new_version_slot;
+
+	pg_write_barrier();
+	slot->installed = true;
+
+	pg_write_barrier();
+	CsnProto->publish_seq++;					/* even: writer done */
+	CsnProto->published_commits++;
 
 	LWLockRelease(&CsnProto->lock);
+
+	/*
+	 * Phase 4: AdvanceWatermark OUTSIDE PublishLock (Issue 15 fix in v9).
+	 * In production this is lock-free with monotonic CAS; here we use a
+	 * separate lock acquisition to demonstrate the structural separation.
+	 */
+maybe_advance:
+	if (advance)
+	{
+		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+		watermark = csn_proto_advance_watermark_locked();
+		LWLockRelease(&CsnProto->lock);
+	}
+	else
+	{
+		watermark = CsnProto->published_csn;
+	}
 
 	PG_RETURN_INT64((int64) watermark);
 }
@@ -504,14 +638,31 @@ csn_mvcc_proto_advance_watermark(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64((int64) watermark);
 }
 
+/*
+ * Abort a transaction (spec S4 v10: aborts do NOT enter the pending ring).
+ *
+ * Phase 2a: Set TxnStatusStore to ABORTED with per-slot generation and
+ * build the new ActiveIndexVersion (REMOVE).  In production these run
+ * outside PublishLock; here we use a brief lock acquisition.
+ *
+ * Phase 3: Minimal critical section --- seqlock odd, active-version swap,
+ * seqlock even.  No ring slot to install, no AdvanceWatermark.
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_abort);
 Datum
 csn_mvcc_proto_abort(PG_FUNCTION_ARGS)
 {
 	uint64		xid = (uint64) PG_GETARG_INT64(0);
 	CsnProtoTxn *txn;
+	int			new_version_slot;
+	int			expected_base;
 
 	csn_proto_ensure_attached();
+
+	/*
+	 * Phase 2a: TxnStatusStore_SetAborted + build version (outside the
+	 * publish critical section in the spec).
+	 */
 	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 
 	txn = csn_proto_txn_locked(xid);
@@ -521,11 +672,41 @@ csn_mvcc_proto_abort(PG_FUNCTION_ARGS)
 	txn->slot_gen++;
 	txn->state = CSN_PROTO_TXN_ABORTED;
 	txn->commit_lsn = 0;
+	pg_write_barrier();
 	txn->slot_gen++;
 
-	CsnProto->publish_seq++;
-	csn_proto_build_version_locked(xid, false);
-	CsnProto->publish_seq++;
+	expected_base = CsnProto->current_version_slot;
+	new_version_slot = csn_proto_build_version(xid, false);
+
+	LWLockRelease(&CsnProto->lock);
+
+	/*
+	 * Phase 3: Minimal critical section.  Contains only seqlock parity
+	 * flips and the active-version swap.  Release-rebuild-reacquire if
+	 * the base version changed.
+	 */
+retry:
+	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+
+	if (CsnProto->current_version_slot != expected_base)
+	{
+		CsnProto->versions[new_version_slot].used = false;
+		LWLockRelease(&CsnProto->lock);
+
+		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
+		expected_base = CsnProto->current_version_slot;
+		new_version_slot = csn_proto_build_version(xid, false);
+		LWLockRelease(&CsnProto->lock);
+		goto retry;
+	}
+
+	CsnProto->publish_seq++;					/* odd */
+	pg_write_barrier();
+
+	CsnProto->current_version_slot = new_version_slot;
+
+	pg_write_barrier();
+	CsnProto->publish_seq++;					/* even */
 	CsnProto->published_aborts++;
 
 	LWLockRelease(&CsnProto->lock);
@@ -533,21 +714,52 @@ csn_mvcc_proto_abort(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/*
+ * Acquire a snapshot (spec S5: seqlock-gated O(1) acquisition).
+ *
+ * Reads GlobalPublishedCSN and current_active_version bracketed by
+ * PublishSeq reads.  If PublishSeq is odd (writer active) or changes
+ * between reads, we retry --- this is the seqlock protocol that ensures
+ * no torn publication (C2) is observed.
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_snapshot);
 Datum
 csn_mvcc_proto_snapshot(PG_FUNCTION_ARGS)
 {
 	uint64		snapid;
+	uint64		snapshot_csn;
+	int			version_slot;
+	uint64		v1,
+				v2;
 
 	csn_proto_ensure_attached();
+
+	do
+	{
+		v1 = CsnProto->publish_seq;
+		if (v1 & 1)
+			continue;
+
+		snapshot_csn = CsnProto->published_csn;
+		version_slot = CsnProto->current_version_slot;
+
+		pg_read_barrier();
+		v2 = CsnProto->publish_seq;
+	} while (v1 != v2);
+
 	LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
-	snapid = csn_proto_snapshot_locked(CsnProto->published_csn,
-									   CsnProto->current_version_slot);
+	snapid = csn_proto_snapshot_locked(snapshot_csn, version_slot);
 	LWLockRelease(&CsnProto->lock);
 
 	PG_RETURN_INT64((int64) snapid);
 }
 
+/*
+ * C21 test helper: acquire a snapshot where CSN is read before a concurrent
+ * ADD but the active_version is read after.  The newly-added xid leaks into
+ * the snapshot's active set even though it was assigned after snapshot_csn
+ * was read; visibility is conservative-safe (XS_INPROGRESS).
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_snapshot_after_internal_add);
 Datum
 csn_mvcc_proto_snapshot_after_internal_add(PG_FUNCTION_ARGS)
@@ -580,6 +792,13 @@ csn_mvcc_proto_last_assigned(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64((int64) xid);
 }
 
+/*
+ * Visibility check (spec S5 XactStatusForSnapshot).
+ *
+ * Uses per-slot generation counter to detect torn reads: generation is
+ * odd while a writer is updating the slot, even when stable (spec S3:
+ * "per-slot 64-bit generation counter is the unit of seqlock retry").
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_visible);
 Datum
 csn_mvcc_proto_visible(PG_FUNCTION_ARGS)
@@ -588,21 +807,40 @@ csn_mvcc_proto_visible(PG_FUNCTION_ARGS)
 	uint64		snapid = (uint64) PG_GETARG_INT64(1);
 	CsnProtoSnapshot *snap;
 	CsnProtoActiveVersion *av;
-	CsnProtoTxn *txn;
+	CsnProtoTxnState state;
+	uint64		commit_lsn;
+	uint64		g1,
+				g2;
 	const char *result;
 
 	csn_proto_ensure_attached();
-	LWLockAcquire(&CsnProto->lock, LW_SHARED);
 
+	LWLockAcquire(&CsnProto->lock, LW_SHARED);
 	if (snapid == 0 || snapid >= CSN_PROTO_MAX_SNAPSHOTS ||
 		!CsnProto->snapshots[snapid].used)
 		elog(ERROR, "invalid prototype snapshot " UINT64_FORMAT, snapid);
-
 	snap = &CsnProto->snapshots[snapid];
 	av = &CsnProto->versions[snap->version_slot];
-	txn = csn_proto_txn_locked(xid);
+	LWLockRelease(&CsnProto->lock);
 
-	switch (txn->state)
+	if (xid == 0 || xid >= CSN_PROTO_MAX_XACTS)
+		elog(ERROR, "prototype xid " UINT64_FORMAT " out of range", xid);
+
+	/* Per-slot generation retry loop. */
+	do
+	{
+		g1 = CsnProto->txns[xid].slot_gen;
+		if (g1 & 1)
+			continue;
+
+		state = CsnProto->txns[xid].state;
+		commit_lsn = CsnProto->txns[xid].commit_lsn;
+
+		pg_read_barrier();
+		g2 = CsnProto->txns[xid].slot_gen;
+	} while (g1 != g2);
+
+	switch (state)
 	{
 		case CSN_PROTO_TXN_ABORTED:
 			result = "XS_ABORTED";
@@ -613,7 +851,7 @@ csn_mvcc_proto_visible(PG_FUNCTION_ARGS)
 		case CSN_PROTO_TXN_COMMITTED:
 			if (csn_proto_version_contains(av, xid))
 				result = "XS_INPROGRESS";
-			else if (txn->commit_lsn > snap->snapshot_csn)
+			else if (commit_lsn > snap->snapshot_csn)
 				result = "XS_FUTURE";
 			else
 				result = "XS_VISIBLE";
@@ -623,8 +861,6 @@ csn_mvcc_proto_visible(PG_FUNCTION_ARGS)
 			result = "XS_ABORTED";
 			break;
 	}
-
-	LWLockRelease(&CsnProto->lock);
 
 	PG_RETURN_TEXT_P(cstring_to_text(result));
 }
@@ -659,6 +895,12 @@ csn_mvcc_proto_state(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(buf.data));
 }
 
+/*
+ * Microbenchmark: assign/commit cycles with windowed active set.
+ * Follows the spec's phase structure: pre-build outside the publish
+ * critical section, minimal critical section (seqlock + swap + install),
+ * and AdvanceWatermark outside the lock.
+ */
 PG_FUNCTION_INFO_V1(csn_mvcc_proto_bench);
 Datum
 csn_mvcc_proto_bench(PG_FUNCTION_ARGS)
@@ -706,19 +948,33 @@ csn_mvcc_proto_bench(PG_FUNCTION_ARGS)
 		if (qlen >= active_window)
 		{
 			int			slotno;
+			int			new_version_slot;
 			uint64		commit_xid = queue[head];
 
 			head = (head + 1) % CSN_PROTO_MAX_ACTIVE;
 			qlen--;
 
+			/* Phase 0-2a: reserve, fill, build version. */
 			LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 			slotno = csn_proto_reserve_slot_locked();
 			csn_proto_fill_slot_locked(slotno, commit_xid, committed + 1);
+			new_version_slot = csn_proto_build_version(commit_xid, false);
+			LWLockRelease(&CsnProto->lock);
+
+			/* Phase 3: minimal critical section. */
+			LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 			CsnProto->publish_seq++;
-			csn_proto_build_version_locked(commit_xid, false);
+			pg_write_barrier();
+			CsnProto->current_version_slot = new_version_slot;
+			pg_write_barrier();
 			CsnProto->ring[slotno].installed = true;
+			pg_write_barrier();
 			CsnProto->publish_seq++;
 			CsnProto->published_commits++;
+			LWLockRelease(&CsnProto->lock);
+
+			/* Phase 4: AdvanceWatermark outside publish lock. */
+			LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 			(void) csn_proto_advance_watermark_locked();
 			LWLockRelease(&CsnProto->lock);
 
@@ -729,6 +985,7 @@ csn_mvcc_proto_bench(PG_FUNCTION_ARGS)
 	while (qlen > 0)
 	{
 		int			slotno;
+		int			new_version_slot;
 		uint64		commit_xid = queue[head];
 
 		head = (head + 1) % CSN_PROTO_MAX_ACTIVE;
@@ -737,11 +994,21 @@ csn_mvcc_proto_bench(PG_FUNCTION_ARGS)
 		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 		slotno = csn_proto_reserve_slot_locked();
 		csn_proto_fill_slot_locked(slotno, commit_xid, committed + 1);
+		new_version_slot = csn_proto_build_version(commit_xid, false);
+		LWLockRelease(&CsnProto->lock);
+
+		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 		CsnProto->publish_seq++;
-		csn_proto_build_version_locked(commit_xid, false);
+		pg_write_barrier();
+		CsnProto->current_version_slot = new_version_slot;
+		pg_write_barrier();
 		CsnProto->ring[slotno].installed = true;
+		pg_write_barrier();
 		CsnProto->publish_seq++;
 		CsnProto->published_commits++;
+		LWLockRelease(&CsnProto->lock);
+
+		LWLockAcquire(&CsnProto->lock, LW_EXCLUSIVE);
 		(void) csn_proto_advance_watermark_locked();
 		LWLockRelease(&CsnProto->lock);
 
