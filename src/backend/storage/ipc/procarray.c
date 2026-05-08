@@ -47,6 +47,8 @@
 
 #include <signal.h>
 
+#include "access/activeidx.h"
+#include "access/csn.h"
 #include "access/subtrans.h"
 #include "access/transam.h"
 #include "access/twophase.h"
@@ -2453,6 +2455,37 @@ GetSnapshotData(Snapshot snapshot)
 	snapshot->active_count = 0;
 	snapshot->regd_count = 0;
 	snapshot->copied = false;
+
+	/* CSN-MVCC: populate CSN snapshot fields when enabled. */
+	snapshot->snapshot_csn = 0;
+	snapshot->csn_active_count = 0;
+	snapshot->csn_xmin = InvalidTransactionId;
+	snapshot->csn_xmax = InvalidTransactionId;
+	snapshot->csn_xcnt = 0;
+	snapshot->csn_snapshot_taken = false;
+
+	if (csn_mvcc)
+	{
+		uint32		csn_copy_nxids;
+
+		snapshot->snapshot_csn = GlobalPublishedCSN_Read();
+		snapshot->csn_active_count = ActiveIndexCount();
+
+		csn_copy_nxids = ActiveIndexCopy(snapshot->xip,
+										 GetMaxSnapshotXidCount(),
+										 &snapshot->csn_xmin,
+										 &snapshot->csn_xmax);
+		snapshot->csn_xcnt = csn_copy_nxids;
+
+		if (csn_mvcc_take_snapshot && !csn_mvcc_verify)
+		{
+			snapshot->xmin = TransactionIdIsValid(snapshot->csn_xmin)
+				? snapshot->csn_xmin : xmax;
+			snapshot->xmax = xmax;
+			snapshot->xcnt = Min(csn_copy_nxids, GetMaxSnapshotXidCount());
+			snapshot->csn_snapshot_taken = true;
+		}
+	}
 
 	return snapshot;
 }
