@@ -1,0 +1,56 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_compare_state s1_snapshot_state s1_read s1_commit
+step s1_begin: BEGIN;
+step s1_compare_state: 
+    SELECT pg_csn_snapshot_compare_state() IS NOT NULL AS has_state;
+
+has_state
+---------
+t        
+(1 row)
+
+step s1_snapshot_state: 
+    SELECT pg_csn_snapshot_state() IS NOT NULL AS has_state;
+
+has_state
+---------
+t        
+(1 row)
+
+step s1_read: SELECT * FROM csn_debug_t ORDER BY id;
+id| v
+--+--
+ 1|10
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s2_begin s2_update s1_compare_state s2_compare_state s2_commit s1_read s1_commit
+step s1_begin: BEGIN;
+step s2_begin: BEGIN;
+step s2_update: UPDATE csn_debug_t SET v = v + 1 WHERE id = 1;
+step s1_compare_state: 
+    SELECT pg_csn_snapshot_compare_state() IS NOT NULL AS has_state;
+
+has_state
+---------
+t        
+(1 row)
+
+step s2_compare_state: 
+    SELECT pg_csn_snapshot_compare_state() IS NOT NULL AS has_state;
+
+has_state
+---------
+t        
+(1 row)
+
+step s2_commit: COMMIT;
+step s1_read: SELECT * FROM csn_debug_t ORDER BY id;
+id| v
+--+--
+ 1|11
+(1 row)
+
+step s1_commit: COMMIT;

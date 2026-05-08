@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "access/commit_ts.h"
+#include "access/csn.h"
 #include "access/multixact.h"
 #include "access/parallel.h"
 #include "access/subtrans.h"
@@ -719,6 +720,8 @@ AssignTransactionId(TransactionState s)
 	 */
 	if (!isSubXact)
 		RegisterPredicateLockingXid(XidFromFullTransactionId(s->fullTransactionId));
+
+	CSNNotifyAssignXid(s->fullTransactionId, isSubXact);
 
 	/*
 	 * Acquire lock on the transaction XID.  (We assume this cannot block.) We
@@ -1586,6 +1589,10 @@ RecordTransactionCommit(void)
 	/* Compute latestXid while we have the child XIDs handy */
 	latestXid = TransactionIdLatest(xid, nchildren, children);
 
+	/* CSN-MVCC: notify commit with the commit-record LSN */
+	if (markXidCommitted)
+		CSNNotifyCommit(GetTopFullTransactionIdIfAny(), XactLastCommitEnd);
+
 	/*
 	 * Wait for synchronous replication, if required. Similar to the decision
 	 * above about using committing asynchronously we only want to wait if
@@ -1909,6 +1916,10 @@ RecordTransactionAbort(bool isSubXact)
 	/* Reset XactLastRecEnd until the next transaction writes something */
 	if (!isSubXact)
 		XactLastRecEnd = 0;
+
+	/* CSN-MVCC: notify abort */
+	if (!isSubXact)
+		CSNNotifyAbort(GetTopFullTransactionIdIfAny());
 
 	/* And clean up local data */
 	if (rels)

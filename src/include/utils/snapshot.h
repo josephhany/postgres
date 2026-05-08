@@ -207,6 +207,14 @@ typedef struct SnapshotData
 	 * transactions completed since the last GetSnapshotData().
 	 */
 	uint64		snapXactCompletionCount;
+
+	/* CSN-MVCC scaffolding fields (populated when csn_mvcc is enabled). */
+	uint64		snapshot_csn;
+	uint64		csn_active_count;
+	TransactionId csn_xmin;
+	TransactionId csn_xmax;
+	uint32		csn_xcnt;
+	bool		csn_snapshot_taken;
 } SnapshotData;
 
 #endif							/* SNAPSHOT_H */

@@ -26,7 +26,9 @@
 
 #include "postgres.h"
 
+#include "access/csn.h"
 #include "access/transam.h"
+#include "access/txnstatus.h"
 #include "access/xact.h"
 #include "funcapi.h"
 #include "lib/qunique.h"
@@ -681,4 +683,94 @@ pg_xact_status(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	else
 		PG_RETURN_TEXT_P(cstring_to_text(status));
+}
+
+/*
+ * pg_csn_status - debug CSN status of a transaction
+ */
+Datum
+pg_csn_status(PG_FUNCTION_ARGS)
+{
+	FullTransactionId fxid = PG_GETARG_FULLTRANSACTIONID(0);
+	TxnStatusEntry entry;
+	char	   *result;
+	const char *state_str;
+
+	if (!TxnStatusStore_Read(fxid, &entry))
+		PG_RETURN_NULL();
+
+	switch (entry.state)
+	{
+		case TXN_UNINITIALIZED:
+			state_str = "uninitialized";
+			break;
+		case TXN_INPROGRESS:
+			state_str = "inprogress";
+			break;
+		case TXN_COMMITTED:
+			state_str = "committed";
+			break;
+		case TXN_ABORTED:
+			state_str = "aborted";
+			break;
+		case TXN_RECLAIMED:
+			state_str = "reclaimed";
+			break;
+		default:
+			state_str = "unknown";
+			break;
+	}
+
+	result = psprintf("state=%s csn=%llu version=%llu",
+					  state_str,
+					  (unsigned long long) entry.commit_csn,
+					  (unsigned long long) entry.version);
+
+	PG_RETURN_TEXT_P(cstring_to_text(result));
+}
+
+/*
+ * pg_csn_snapshot_state - debug CSN state of active snapshot
+ */
+Datum
+pg_csn_snapshot_state(PG_FUNCTION_ARGS)
+{
+	Snapshot	cur = GetActiveSnapshot();
+	char	   *result;
+
+	if (cur == NULL)
+		cur = GetTransactionSnapshot();
+
+	result = psprintf("taken=%s csn=%llu active=%llu xmin=%u xmax=%u xcnt=%u",
+					  cur->csn_snapshot_taken ? "true" : "false",
+					  (unsigned long long) cur->snapshot_csn,
+					  (unsigned long long) cur->csn_active_count,
+					  cur->csn_xmin,
+					  cur->csn_xmax,
+					  cur->csn_xcnt);
+
+	PG_RETURN_TEXT_P(cstring_to_text(result));
+}
+
+/*
+ * pg_csn_snapshot_compare_state - debug legacy and CSN snapshot state
+ */
+Datum
+pg_csn_snapshot_compare_state(PG_FUNCTION_ARGS)
+{
+	Snapshot	cur = GetActiveSnapshot();
+	char	   *result;
+
+	if (cur == NULL)
+		cur = GetTransactionSnapshot();
+
+	result = psprintf("legacy{xmin=%u xmax=%u xcnt=%u} "
+					  "csn{taken=%s csn=%llu active=%llu xmin=%u xmax=%u xcnt=%u}",
+					  cur->xmin, cur->xmax, cur->xcnt,
+					  cur->csn_snapshot_taken ? "true" : "false",
+					  (unsigned long long) cur->snapshot_csn,
+					  (unsigned long long) cur->csn_active_count,
+					  cur->csn_xmin, cur->csn_xmax, cur->csn_xcnt);
+
+	PG_RETURN_TEXT_P(cstring_to_text(result));
 }

@@ -12769,4 +12769,15 @@
   proname => 'hashoid8extended', prorettype => 'int8',
   proargtypes => 'oid8 int8', prosrc => 'hashoid8extended' },
 
+{ oid => '9901', descr => 'debug CSN status of transaction',
+  proname => 'pg_csn_status', provolatile => 'v', prorettype => 'text',
+  proargtypes => 'xid8', prosrc => 'pg_csn_status' },
+{ oid => '9902', descr => 'debug CSN state of active snapshot',
+  proname => 'pg_csn_snapshot_state', provolatile => 'v', prorettype => 'text',
+  proargtypes => '', prosrc => 'pg_csn_snapshot_state' },
+{ oid => '9903', descr => 'debug legacy and CSN snapshot state',
+  proname => 'pg_csn_snapshot_compare_state', provolatile => 'v',
+  prorettype => 'text', proargtypes => '',
+  prosrc => 'pg_csn_snapshot_compare_state' },
+
 ]

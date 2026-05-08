@@ -13,6 +13,9 @@ top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
 
 OBJS = \
+	activeidx.o \
+	csn.o \
+	txnstatus.o \
 	clog.o \
 	commit_ts.o \
 	generic_xlog.o \

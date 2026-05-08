@@ -66,11 +66,13 @@
 
 #include "postgres.h"
 
+#include "access/csn.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/multixact.h"
 #include "access/tableam.h"
 #include "access/transam.h"
+#include "access/txnstatus.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "storage/bufmgr.h"
@@ -1734,6 +1736,58 @@ HeapTupleSatisfiesVisibility(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 	switch (snapshot->snapshot_type)
 	{
 		case SNAPSHOT_MVCC:
+			if (csn_mvcc)
+			{
+				HeapTupleHeader tuple = htup->t_data;
+				bool		legacy_visible;
+				bool		csn_visible;
+
+				legacy_visible = HeapTupleSatisfiesMVCC(htup, snapshot, buffer, NULL);
+				csn_visible = legacy_visible;
+
+				if (snapshot->csn_snapshot_taken &&
+					snapshot->snapshot_csn != 0 &&
+					HeapTupleHeaderXminCommitted(tuple) &&
+					!HeapTupleHeaderXminFrozen(tuple))
+				{
+					TransactionId xmin_val = HeapTupleHeaderGetRawXmin(tuple);
+					TxnStatusEntry status;
+
+					if (TransactionIdIsNormal(xmin_val) &&
+						!TransactionIdIsCurrentTransactionId(xmin_val) &&
+						TxnStatusStore_ReadXid(xmin_val, &status) &&
+						status.state == TXN_COMMITTED &&
+						status.commit_csn > snapshot->snapshot_csn)
+						csn_visible = false;
+				}
+
+				if (csn_visible &&
+					snapshot->csn_snapshot_taken &&
+					snapshot->snapshot_csn != 0 &&
+					!(tuple->t_infomask & HEAP_XMAX_INVALID) &&
+					!HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask) &&
+					!(tuple->t_infomask & HEAP_XMAX_IS_MULTI))
+				{
+					TransactionId xmax_val = HeapTupleHeaderGetRawXmax(tuple);
+					TxnStatusEntry status;
+
+					if (TransactionIdIsNormal(xmax_val) &&
+						!TransactionIdIsCurrentTransactionId(xmax_val) &&
+						TxnStatusStore_ReadXid(xmax_val, &status) &&
+						status.state == TXN_COMMITTED &&
+						status.commit_csn <= snapshot->snapshot_csn)
+						csn_visible = false;
+				}
+
+				if (csn_mvcc_verify && csn_visible != legacy_visible)
+					elog(WARNING, "csn_mvcc_verify: visibility mismatch at tid (%u,%u)",
+						 ItemPointerGetBlockNumber(&htup->t_self),
+						 ItemPointerGetOffsetNumber(&htup->t_self));
+
+				if (csn_mvcc_take_visibility)
+					return csn_visible;
+				return legacy_visible;
+			}
 			return HeapTupleSatisfiesMVCC(htup, snapshot, buffer, NULL);
 		case SNAPSHOT_SELF:
 			return HeapTupleSatisfiesSelf(htup, snapshot, buffer);
